@@ -164,7 +164,7 @@ func (k *kube) do(ctx context.Context, method, path string, in, out any) error {
 	if in != nil {
 		kind := "application/json"
 		if method == http.MethodPatch {
-			kind = "application/strategic-merge-patch+json"
+			kind = "application/merge-patch+json"
 		}
 		req.Header.Set("Content-Type", kind)
 	}
@@ -216,14 +216,34 @@ func (k *kube) deletePod(ctx context.Context, p pod) error {
 	return k.do(ctx, http.MethodDelete, "/api/v1/namespaces/"+url.PathEscape(p.Meta.Namespace)+"/pods/"+url.PathEscape(p.Meta.Name), in, nil)
 }
 
-// closeNode keeps new pods off the node (or lets them in again) with a taint of its own; other taints stay as they are.
+// closeNode keeps new pods off the node (or lets them in again) with a taint of its own. The API replaces the list of
+// taints as a whole, so the others are read and sent back; the resourceVersion refuses the write if the node changed since.
 func (k *kube) closeNode(ctx context.Context, node string, closed bool) error {
-	taint := map[string]string{"key": taintKey, "effect": "NoSchedule"}
-	if !closed {
-		taint["$patch"] = "delete" // no error when it is not there
+	path := "/api/v1/nodes/" + url.PathEscape(node)
+	var err error
+	for range 3 { // the kubelet and others write to a node all the time
+		var n struct {
+			Meta meta `json:"metadata"`
+			Spec struct {
+				Taints []map[string]any `json:"taints"`
+			} `json:"spec"`
+		}
+		if err = k.do(ctx, http.MethodGet, path, nil, &n); err != nil {
+			return err
+		}
+		others := slices.DeleteFunc(slices.Clone(n.Spec.Taints), func(t map[string]any) bool { return t["key"] == taintKey })
+		if (len(others) < len(n.Spec.Taints)) == closed {
+			return nil // as wanted already
+		}
+		if closed {
+			others = append(others, map[string]any{"key": taintKey, "effect": "NoSchedule"})
+		}
+		in := map[string]any{"metadata": map[string]any{"resourceVersion": n.Meta.ResourceVersion}, "spec": map[string]any{"taints": others}}
+		if err = k.do(ctx, http.MethodPatch, path, in, nil); !isCode(err, http.StatusConflict) {
+			return err
+		}
 	}
-	in := map[string]any{"spec": map[string]any{"taints": []any{taint}}}
-	return k.do(ctx, http.MethodPatch, "/api/v1/nodes/"+url.PathEscape(node), in, nil)
+	return err
 }
 
 type lease struct {

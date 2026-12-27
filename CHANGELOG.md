@@ -2,11 +2,16 @@
 
 Versions follow [semver](https://semver.org): the number is in [VERSION](VERSION), in the binary (`--version`) and in the chart.
 
+## 0.3.1 (2026-12-27)
+
+- Fixed: the taint of 0.3.0 was never removed again. The API replaces the taints of a node as a whole; they are read first
+  now, the others are kept, and a node that is as wanted is not written to. **Do not use 0.3.0.**
+
 ## 0.3.0 (2026-12-27)
 
 - Fixed: a Deployment starts the next pod before the old one is gone; on the same node it got the same dead mount and never
   started. The node now gets the taint `volume-medic/healing` until the mount is gone, for 3 minutes at most.
-- New right `patch` on nodes, limited by the admission policy to this one taint of the own node.
+- New rights `get` and `patch` on nodes, writes are limited by the admission policy to this one taint of the own node.
 
 ## 0.2.0 (2026-12-27)
 

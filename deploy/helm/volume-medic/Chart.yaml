@@ -2,5 +2,5 @@ apiVersion: v2
 name: volume-medic
 description: Recreates pods whose Mayastor volume lost its block device
 type: application
-version: 0.3.0
-appVersion: 0.3.0
+version: 0.3.1
+appVersion: 0.3.1

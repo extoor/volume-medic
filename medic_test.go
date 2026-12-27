@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,19 +24,22 @@ const (
 
 // world is a node (mount table, sysfs) plus a cluster API and a storage API, all in memory or a temporary folder.
 type world struct {
-	t          *testing.T
-	m          *medic
-	clock      time.Time
-	pods       []map[string]any
-	deleted    []string
-	status     string            // of the volume in the storage API
-	lease      map[string]any    // nil: not there yet
-	leaseTaken bool              // another node creates it first
-	instances  int               // of the database cluster "db", its primary is db-1
-	repl       map[string]string // metrics page of an instance
-	dev        string
-	taint      string // of the node
-	noTaint    bool   // the API refuses it
+	t           *testing.T
+	m           *medic
+	clock       time.Time
+	pods        []map[string]any
+	deleted     []string
+	status      string            // of the volume in the storage API
+	lease       map[string]any    // nil: not there yet
+	leaseTaken  bool              // another node creates it first
+	instances   int               // of the database cluster "db", its primary is db-1
+	repl        map[string]string // metrics page of an instance
+	dev         string
+	taints      []map[string]any // of the node
+	nodeVersion int
+	nodeWrites  int
+	conflicts   int  // refuse so many writes to the node
+	noTaint     bool // refuse all of them
 }
 
 func testPod(name, node, claim string, labels map[string]string, ready bool) map[string]any {
@@ -54,7 +58,7 @@ func testPod(name, node, claim string, labels map[string]string, ready bool) map
 func newWorld(t *testing.T) *world {
 	t.Helper()
 	dir := t.TempDir()
-	w := &world{t: t, clock: time.Date(2026, 12, 27, 12, 42, 0, 0, time.UTC), status: "Online",
+	w := &world{t: t, clock: time.Date(2026, 12, 27, 12, 42, 0, 0, time.UTC), status: "Online", taints: []map[string]any{foreignTaint},
 		lease: map[string]any{"metadata": map[string]any{"name": leaseName, "resourceVersion": "1"}, "spec": map[string]any{}}}
 	blocks := filepath.Join(dir, "sys", "dev", "block")
 	if err := os.MkdirAll(filepath.Join(blocks, "179:0"), 0o755); err != nil {
@@ -111,23 +115,34 @@ func (w *world) serve(rw http.ResponseWriter, r *http.Request) {
 			w.t.Errorf("delete of %s: uid %q, grace %v", name, in.Pre.UID, in.Grace)
 		}
 		w.deleted = append(w.deleted, name)
-	case p == "/api/v1/nodes/"+testNode && r.Method == http.MethodPatch:
+	case p == "/api/v1/nodes/"+testNode && r.Method == http.MethodGet:
+		reply(map[string]any{"metadata": map[string]any{"name": testNode, "resourceVersion": fmt.Sprint(w.nodeVersion)}, "spec": map[string]any{"taints": w.taints}})
+	case p == "/api/v1/nodes/"+testNode && r.Method == http.MethodPatch: // like the API: the list is replaced as a whole
 		var in struct {
+			Meta meta `json:"metadata"`
 			Spec struct {
-				Taints []map[string]string `json:"taints"`
+				Taints []map[string]any `json:"taints"`
 			} `json:"spec"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&in)
-		if r.Header.Get("Content-Type") != "application/strategic-merge-patch+json" || len(in.Spec.Taints) != 1 || in.Spec.Taints[0]["key"] != taintKey {
-			w.t.Errorf("patch of the node: %v", in)
+		if r.Header.Get("Content-Type") != "application/merge-patch+json" {
+			w.t.Error(r.Header.Get("Content-Type"))
 		}
-		if w.noTaint {
+		w.nodeWrites++
+		switch {
+		case w.noTaint:
 			rw.WriteHeader(http.StatusForbidden)
 			return
+		case w.conflicts > 0:
+			w.conflicts--
+			w.nodeVersion++
+			rw.WriteHeader(http.StatusConflict)
+			return
+		case in.Meta.ResourceVersion != fmt.Sprint(w.nodeVersion):
+			w.t.Error("write without the version that was read")
 		}
-		if w.taint = in.Spec.Taints[0]["effect"]; in.Spec.Taints[0]["$patch"] == "delete" {
-			w.taint = ""
-		}
+		w.taints = in.Spec.Taints
+		w.nodeVersion++
 		reply(map[string]any{})
 	case p == "/apis/coordination.k8s.io/v1/namespaces/openebs/leases/"+leaseName:
 		if w.lease == nil {
@@ -208,6 +223,17 @@ func TestRecreatesAllUsersOnThisNode(t *testing.T) {
 	}
 }
 
+var foreignTaint = map[string]any{"key": "small-disk", "value": "true", "effect": "PreferNoSchedule"}
+
+// tainted tells whether the node is closed; the taint of somebody else always has to be there as it was.
+func (w *world) tainted() bool {
+	w.t.Helper()
+	if len(w.taints) == 0 || !maps.Equal(w.taints[0], foreignTaint) || len(w.taints) > 2 {
+		w.t.Fatal("another taint was changed:", w.taints)
+	}
+	return len(w.taints) == 2 && w.taints[1]["key"] == taintKey && w.taints[1]["effect"] == "NoSchedule"
+}
+
 func deploymentPod(name string) map[string]any {
 	p := testPod(name, testNode, "data", nil, true)
 	p["metadata"].(map[string]any)["ownerReferences"] = []any{map[string]any{"kind": "ReplicaSet", "controller": true}}
@@ -218,11 +244,12 @@ func TestKeepsTheNextPodAwayUntilTheMountIsGone(t *testing.T) {
 	w := newWorld(t)
 	closed := func(want bool) {
 		t.Helper()
-		if (w.taint == "NoSchedule") != want || w.m.closed != want {
-			t.Fatalf("taint %q, closed %v, want %v", w.taint, w.m.closed, want)
+		if w.tainted() != want || w.m.closed != want {
+			t.Fatalf("taints %v, closed %v, want %v", w.taints, w.m.closed, want)
 		}
 	}
 	w.pods = append(w.pods, deploymentPod("app"))
+	w.conflicts = 2
 	w.loseDevice()
 	w.round(0)
 	w.round(time.Minute, "app")
@@ -262,10 +289,15 @@ func TestNodeStaysOpenForAStatefulSet(t *testing.T) {
 
 func TestStartRemovesALeftTaint(t *testing.T) {
 	w := newWorld(t)
-	w.taint, w.m.closed = "NoSchedule", true
+	w.taints, w.m.closed = append(w.taints, map[string]any{"key": taintKey, "effect": "NoSchedule"}), true
 	w.round(0)
-	if w.taint != "" || w.m.closed {
-		t.Fatal(w.taint, w.m.closed)
+	if w.tainted() || w.m.closed {
+		t.Fatal(w.taints, w.m.closed)
+	}
+	w.nodeWrites, w.m.closed = 0, true
+	w.round(0)
+	if w.nodeWrites != 0 || w.m.closed {
+		t.Fatal("a node without the taint is not written to", w.nodeWrites)
 	}
 }
 
