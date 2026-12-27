@@ -2,6 +2,12 @@
 
 Versions follow [semver](https://semver.org): the number is in [VERSION](VERSION), in the binary (`--version`) and in the chart.
 
+## 0.3.2 (2026-12-28)
+
+- The node stays closed until all dead mounts of the deleted pods are gone, not only the one that was healed.
+- A pod that does not stop 2 minutes after its grace period (a process hangs on the dead device) counts as stuck: it is
+  reported, never forced, and uses up no attempt.
+
 ## 0.3.1 (2026-12-27)
 
 - Fixed: the taint of 0.3.0 was never removed again. The API replaces the taints of a node as a whole; they are read first

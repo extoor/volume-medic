@@ -24,8 +24,8 @@ this node that use the volume, and their controller creates them again.
 | Pace | one volume per minute in the whole cluster (a Lease) |
 | Retries | 3 per volume, 10 min apart, then `volume_medic_stuck_volumes` |
 | Many at once | over 6 dead volumes on a node: report only |
-| Pods | only pods with a controller; normal grace period, never by force |
-| Same node | a Deployment starts the next pod at once, and on the same node it gets the same dead mount: the node gets the taint `volume-medic/healing` until the mount is gone, 3 minutes at most |
+| Pods | only pods with a controller; normal grace period, never by force; one that does not stop is reported as stuck |
+| Same node | a Deployment starts the next pod at once, and on the same node it gets the same dead mount: the node gets the taint `volume-medic/healing` until all dead mounts of the pod are gone, 3 minutes at most |
 | Opt out | annotation `volume-medic/ignore: "true"` on the pod, or the namespace in `reportOnly` |
 
 It cannot delete volumes or claims, and an admission policy limits it to pods and this one taint of its own node. It does not repair a node that hangs.

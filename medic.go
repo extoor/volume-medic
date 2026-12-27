@@ -19,6 +19,7 @@ const (
 	leaseName        = "volume-medic"
 	taintKey         = "volume-medic/healing" // on the own node while a dead mount is being given up
 	maxClosed        = 3 * time.Minute        // then new pods may start here again, whatever became of the mount
+	maxStopping      = 2 * time.Minute        // after its grace period a pod should be gone; it is never forced
 	closedPace       = 5 * time.Second        // between two rounds while the node is closed
 )
 
@@ -34,6 +35,7 @@ type config struct {
 }
 
 type volumeState struct {
+	claim    string // namespace/name, "" until it was looked up
 	since    time.Time
 	last     time.Time
 	attempts int
@@ -48,23 +50,33 @@ type medic struct {
 	now        func() time.Time
 	dead       map[string]*volumeState // by volume hash
 	stats      *stats
-	closed     bool // new pods are kept off this node; true at the start: a copy that crashed may have left its taint
-	closedFor  string
+	closed     bool     // new pods are kept off this node; true at the start: a copy that crashed may have left its taint
+	closedFor  []string // claims of the pods that were deleted; none after the start
 	closedAt   time.Time
 }
 
-// reopen lets new pods in again when the volume the node was closed for is unmounted, or after maxClosed.
+// holding: a dead mount that the next pods would get again is still there.
+func (m *medic) holding() bool {
+	for _, st := range m.dead {
+		if len(m.closedFor) > 0 && (st.claim == "" || slices.Contains(m.closedFor, st.claim)) {
+			return true
+		}
+	}
+	return false
+}
+
+// reopen lets new pods in again when no dead mount of the deleted pods is left, or after maxClosed.
 func (m *medic) reopen(ctx context.Context, now bool) error {
-	if !m.closed || !now && m.dead[m.closedFor] != nil && m.now().Sub(m.closedAt) < maxClosed {
+	if !m.closed || !now && m.holding() && m.now().Sub(m.closedAt) < maxClosed {
 		return nil
 	}
 	if err := m.kube.closeNode(ctx, m.cfg.node, false); err != nil {
 		return fmt.Errorf("open the node: %w", err)
 	}
-	if m.closedFor != "" {
-		slog.Info("node takes new pods again", "node", m.cfg.node, "closed_for", m.now().Sub(m.closedAt).Round(time.Second), "volume_hash", m.closedFor[:12], "unmounted", m.dead[m.closedFor] == nil)
+	if len(m.closedFor) > 0 {
+		slog.Info("node takes new pods again", "node", m.cfg.node, "closed_for", m.now().Sub(m.closedAt).Round(time.Second), "claims", strings.Join(m.closedFor, ","), "unmounted", !m.holding())
 	}
-	m.closed, m.closedFor = false, ""
+	m.closed, m.closedFor = false, nil
 	return nil
 }
 
@@ -133,6 +145,11 @@ func (m *medic) check(ctx context.Context) error {
 			byHash[volumeHash(pv.Spec.CSI.Handle)] = pv
 		}
 	}
+	for h, st := range m.dead {
+		if pv, ok := byHash[h]; ok && pv.Spec.Claim != nil {
+			st.claim = pv.Spec.Claim.Namespace + "/" + pv.Spec.Claim.Name
+		}
+	}
 	for _, h := range dead {
 		st := m.dead[h]
 		pv, ok := byHash[h]
@@ -193,6 +210,9 @@ func (m *medic) heal(ctx context.Context, st *volumeState, pv persistentVolume, 
 			return say("pod " + p.Meta.Name + " has no controller, nobody would create it again")
 		}
 		if p.Meta.Deletion != nil {
+			if now.Sub(*p.Meta.Deletion) > maxStopping { // the time its grace period ends: it hangs on the dead device
+				return say("pod " + p.Meta.Name + " does not stop, needs a person")
+			}
 			return say("pod " + p.Meta.Name + " is being deleted already")
 		}
 		users = append(users, p)
@@ -239,7 +259,12 @@ func (m *medic) heal(ctx context.Context, st *volumeState, pv persistentVolume, 
 		if err := m.kube.closeNode(ctx, m.cfg.node, true); err != nil {
 			return false, fmt.Errorf("close the node: %w", err)
 		}
-		m.closed, m.closedFor, m.closedAt = true, volumeHash(pv.Spec.CSI.Handle), now
+		m.closed, m.closedFor, m.closedAt = true, nil, now
+		for _, p := range users { // all their volumes: more than one of them may be dead
+			for _, c := range p.claims() {
+				m.closedFor = append(m.closedFor, ns+"/"+c)
+			}
+		}
 		log = append(log, "node_closed", true)
 	}
 	st.last = now

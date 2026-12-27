@@ -77,14 +77,17 @@ func (p pod) overlaps() bool {
 	return slices.ContainsFunc(p.Meta.Owners, func(o owner) bool { return o.Controller && o.Kind != "StatefulSet" && o.Kind != "Cluster" })
 }
 
-func (p pod) uses(claim string) bool {
+func (p pod) claims() []string {
+	var out []string
 	for _, v := range p.Spec.Volumes {
-		if v.PVC != nil && v.PVC.Claim == claim {
-			return true
+		if v.PVC != nil {
+			out = append(out, v.PVC.Claim)
 		}
 	}
-	return false
+	return out
 }
+
+func (p pod) uses(claim string) bool { return slices.Contains(p.claims(), claim) }
 
 type persistentVolume struct {
 	Meta meta `json:"metadata"`

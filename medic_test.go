@@ -19,6 +19,7 @@ import (
 const (
 	testNode   = "node1"
 	testHandle = "11111111-2222-3333-4444-555555555555"
+	logsHandle = "66666666-2222-3333-4444-555555555555" // of the claim "logs"
 	testPlugin = "/var/lib/kubelet/plugins/kubernetes.io/csi/io.openebs.csi-mayastor"
 )
 
@@ -35,6 +36,7 @@ type world struct {
 	instances   int               // of the database cluster "db", its primary is db-1
 	repl        map[string]string // metrics page of an instance
 	dev         string
+	logsDev     string
 	taints      []map[string]any // of the node
 	nodeVersion int
 	nodeWrites  int
@@ -68,10 +70,15 @@ func newWorld(t *testing.T) *world {
 	if err := os.Mkdir(w.dev, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	w.logsDev = filepath.Join(blocks, "259:8")
+	if err := os.Mkdir(w.logsDev, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	table := fmt.Sprintf("30 1 179:2 / / rw - ext4 /dev/root rw\n"+
 		"90 30 259:7 / %[1]s/%[2]s/globalmount rw,relatime shared:1 - ext4 /dev/nvme5n1 rw\n"+
 		"91 30 259:7 / /var/lib/kubelet/pods/x/volumes/kubernetes.io~csi/pvc-1/mount rw - ext4 /dev/nvme5n1 rw\n"+
-		"92 30 0:55 / %[1]s/%[3]s/globalmount rw - nfs srv:/x rw\n", testPlugin, volumeHash(testHandle), volumeHash("nfs"))
+		"92 30 0:55 / %[1]s/%[3]s/globalmount rw - nfs srv:/x rw\n"+
+		"93 30 259:8 / %[1]s/%[4]s/globalmount rw - ext4 /dev/nvme6n1 rw\n", testPlugin, volumeHash(testHandle), volumeHash("nfs"), volumeHash(logsHandle))
 	info := filepath.Join(dir, "mountinfo")
 	if err := os.WriteFile(info, []byte(table), 0o644); err != nil {
 		t.Fatal(err)
@@ -90,10 +97,13 @@ func (w *world) serve(rw http.ResponseWriter, r *http.Request) {
 	reply := func(v any) { _ = json.NewEncoder(rw).Encode(v) }
 	switch p := r.URL.Path; {
 	case p == "/api/v1/persistentvolumes":
-		reply(map[string]any{"items": []any{map[string]any{"metadata": map[string]any{"name": "pvc-1"}, "spec": map[string]any{
-			"claimRef": map[string]any{"namespace": "app", "name": "data"},
-			"csi":      map[string]any{"driver": "io.openebs.csi-mayastor", "volumeHandle": testHandle}}}}})
-	case p == "/v0/volumes/"+testHandle:
+		pv := func(name, claim, handle string) any {
+			return map[string]any{"metadata": map[string]any{"name": name}, "spec": map[string]any{
+				"claimRef": map[string]any{"namespace": "app", "name": claim},
+				"csi":      map[string]any{"driver": "io.openebs.csi-mayastor", "volumeHandle": handle}}}
+		}
+		reply(map[string]any{"items": []any{pv("pvc-1", "data", testHandle), pv("pvc-2", "logs", logsHandle)}})
+	case p == "/v0/volumes/"+testHandle, p == "/v0/volumes/"+logsHandle:
 		reply(map[string]any{"state": map[string]any{"status": w.status}})
 	case p == "/api/v1/namespaces/app/pods":
 		var out []any
@@ -278,6 +288,52 @@ func TestKeepsTheNextPodAwayUntilTheMountIsGone(t *testing.T) {
 	closed(false)
 }
 
+// Both volumes of a pod die together: the next pod may not come while one of the dead mounts is left.
+func TestNodeStaysClosedForAllVolumesOfThePod(t *testing.T) {
+	w := newWorld(t)
+	p := deploymentPod("app")
+	spec := p["spec"].(map[string]any)
+	spec["volumes"] = append(spec["volumes"].([]any), map[string]any{"persistentVolumeClaim": map[string]any{"claimName": "logs"}})
+	w.pods = append(w.pods, p)
+	w.loseDevice()
+	if err := os.Remove(w.logsDev); err != nil {
+		t.Fatal(err)
+	}
+	w.round(0)
+	w.round(time.Minute, "app")
+	w.pods = nil
+	for _, dev := range []string{w.dev, w.logsDev} {
+		w.round(closedPace)
+		if !w.tainted() {
+			t.Fatal("open while a dead mount is left")
+		}
+		if err := os.Mkdir(dev, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.round(closedPace)
+	if w.tainted() {
+		t.Fatal("still closed")
+	}
+}
+
+// A process that hangs on the dead device keeps its pod: report it, delete nothing, use up no attempt.
+func TestPodThatDoesNotStopNeedsAPerson(t *testing.T) {
+	w := newWorld(t)
+	w.pods = append(w.pods, deploymentPod("app"))
+	w.loseDevice()
+	w.round(0)
+	w.round(time.Minute, "app")
+	w.pods[0]["metadata"].(map[string]any)["deletionTimestamp"] = w.clock.Add(30 * time.Second).Format(time.RFC3339)
+	w.pods = append(w.pods, deploymentPod("next"))
+	w.round(11 * time.Minute)
+	w.round(time.Hour)
+	st := w.m.dead[volumeHash(testHandle)]
+	if st.verdict != "pod app does not stop, needs a person" || w.m.stats.stuck != 1 || st.attempts != 1 || w.tainted() {
+		t.Fatal(st.verdict, w.m.stats.stuck, st.attempts, w.taints)
+	}
+}
+
 func TestNodeStaysOpenForAStatefulSet(t *testing.T) {
 	w := newWorld(t)
 	w.pods = append(w.pods, testPod("app", testNode, "data", nil, true))
@@ -338,7 +394,7 @@ func TestGuards(t *testing.T) {
 		"too many":    {func(w *world) { w.m.cfg.maxDead = 0 }, "too many"},
 		"annotation":  {func(w *world) { set(w.pods[0], "annotations", map[string]string{ignoreAnnotation: "true"}) }, "ignored"},
 		"bare pod":    {func(w *world) { set(w.pods[0], "ownerReferences", nil) }, "pod app has no controller"},
-		"deleting":    {func(w *world) { set(w.pods[0], "deletionTimestamp", "2026-12-27T12:00:00Z") }, "pod app is being deleted"},
+		"deleting":    {func(w *world) { set(w.pods[0], "deletionTimestamp", w.clock.Add(time.Minute).Format(time.RFC3339)) }, "pod app is being deleted"},
 		"turn": {func(w *world) {
 			w.lease["spec"] = map[string]any{"renewTime": w.clock.Add(50 * time.Second).Format(microTime), "leaseDurationSeconds": 60}
 		}, "waiting for its turn"},
