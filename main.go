@@ -126,7 +126,7 @@ func run(c config, interval time.Duration, listen string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
-	m := &medic{cfg: c, kube: k, http: &http.Client{Timeout: 10 * time.Second}, metricsURL: instanceMetricsURL, now: time.Now, dead: map[string]*volumeState{}, stats: &stats{last: time.Now()}}
+	m := &medic{cfg: c, kube: k, http: &http.Client{Timeout: 10 * time.Second}, metricsURL: instanceMetricsURL, now: time.Now, dead: map[string]*volumeState{}, stats: &stats{last: time.Now()}, closed: c.act}
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", m.stats)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -148,10 +148,17 @@ func run(c config, interval time.Duration, listen string) error {
 			slog.Error("round failed", "err", err)
 		}
 		cancel()
+		if m.closed {
+			t.Reset(min(interval, closedPace))
+		} else {
+			t.Reset(interval)
+		}
 		select {
 		case <-ctx.Done():
 			slog.Info("stopping")
-			return nil
+			end, done := context.WithTimeout(context.Background(), 5*time.Second)
+			defer done()
+			return m.reopen(end, true)
 		case err := <-failed:
 			return err
 		case <-t.C:

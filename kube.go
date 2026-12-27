@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -30,10 +31,12 @@ type meta struct {
 	Labels          map[string]string `json:"labels,omitempty"`
 	Annotations     map[string]string `json:"annotations,omitempty"`
 	Deletion        *time.Time        `json:"deletionTimestamp,omitempty"`
-	Owners          []struct {
-		Kind       string `json:"kind"`
-		Controller bool   `json:"controller"`
-	} `json:"ownerReferences,omitempty"`
+	Owners          []owner           `json:"ownerReferences,omitempty"`
+}
+
+type owner struct {
+	Kind       string `json:"kind"`
+	Controller bool   `json:"controller"`
 }
 
 type pod struct {
@@ -65,12 +68,13 @@ func (p pod) ready() bool {
 }
 
 func (p pod) controlled() bool {
-	for _, o := range p.Meta.Owners {
-		if o.Controller {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(p.Meta.Owners, func(o owner) bool { return o.Controller })
+}
+
+// overlaps: the controller of this pod may start the next one while this one still holds the volume. A StatefulSet and
+// CloudNativePG give the new pod the same name, so they have to wait.
+func (p pod) overlaps() bool {
+	return slices.ContainsFunc(p.Meta.Owners, func(o owner) bool { return o.Controller && o.Kind != "StatefulSet" && o.Kind != "Cluster" })
 }
 
 func (p pod) uses(claim string) bool {
@@ -158,7 +162,11 @@ func (k *kube) do(ctx context.Context, method, path string, in, out any) error {
 	}
 	req.Header.Set("Accept", "application/json")
 	if in != nil {
-		req.Header.Set("Content-Type", "application/json")
+		kind := "application/json"
+		if method == http.MethodPatch {
+			kind = "application/strategic-merge-patch+json"
+		}
+		req.Header.Set("Content-Type", kind)
 	}
 	resp, err := k.http.Do(req)
 	if err != nil {
@@ -206,6 +214,16 @@ func (k *kube) pods(ctx context.Context, ns, field, label string) ([]pod, error)
 func (k *kube) deletePod(ctx context.Context, p pod) error {
 	in := map[string]any{"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": map[string]string{"uid": p.Meta.UID}}
 	return k.do(ctx, http.MethodDelete, "/api/v1/namespaces/"+url.PathEscape(p.Meta.Namespace)+"/pods/"+url.PathEscape(p.Meta.Name), in, nil)
+}
+
+// closeNode keeps new pods off the node (or lets them in again) with a taint of its own; other taints stay as they are.
+func (k *kube) closeNode(ctx context.Context, node string, closed bool) error {
+	taint := map[string]string{"key": taintKey, "effect": "NoSchedule"}
+	if !closed {
+		taint["$patch"] = "delete" // no error when it is not there
+	}
+	in := map[string]any{"spec": map[string]any{"taints": []any{taint}}}
+	return k.do(ctx, http.MethodPatch, "/api/v1/nodes/"+url.PathEscape(node), in, nil)
 }
 
 type lease struct {

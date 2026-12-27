@@ -17,6 +17,9 @@ const (
 	ignoreAnnotation = "volume-medic/ignore" // "true" on a pod: never touch its volume
 	waitForStorage   = "waiting for the storage"
 	leaseName        = "volume-medic"
+	taintKey         = "volume-medic/healing" // on the own node while a dead mount is being given up
+	maxClosed        = 3 * time.Minute        // then new pods may start here again, whatever became of the mount
+	closedPace       = 5 * time.Second        // between two rounds while the node is closed
 )
 
 type config struct {
@@ -45,6 +48,24 @@ type medic struct {
 	now        func() time.Time
 	dead       map[string]*volumeState // by volume hash
 	stats      *stats
+	closed     bool // new pods are kept off this node; true at the start: a copy that crashed may have left its taint
+	closedFor  string
+	closedAt   time.Time
+}
+
+// reopen lets new pods in again when the volume the node was closed for is unmounted, or after maxClosed.
+func (m *medic) reopen(ctx context.Context, now bool) error {
+	if !m.closed || !now && m.dead[m.closedFor] != nil && m.now().Sub(m.closedAt) < maxClosed {
+		return nil
+	}
+	if err := m.kube.closeNode(ctx, m.cfg.node, false); err != nil {
+		return fmt.Errorf("open the node: %w", err)
+	}
+	if m.closedFor != "" {
+		slog.Info("node takes new pods again", "node", m.cfg.node, "closed_for", m.now().Sub(m.closedAt).Round(time.Second), "volume_hash", m.closedFor[:12], "unmounted", m.dead[m.closedFor] == nil)
+	}
+	m.closed, m.closedFor = false, ""
+	return nil
 }
 
 // storageOnline asks the Mayastor API whether the volume can be used again.
@@ -96,6 +117,9 @@ func (m *medic) check(ctx context.Context) error {
 		}
 	}
 	defer func() { m.stats.set(len(mounts), m.dead) }()
+	if err := m.reopen(ctx, false); err != nil {
+		return err
+	}
 	if len(dead) == 0 {
 		return nil // the usual round: no API call at all
 	}
@@ -208,6 +232,15 @@ func (m *medic) heal(ctx context.Context, st *volumeState, pv persistentVolume, 
 	}
 	if !turn {
 		return say("waiting for its turn")
+	}
+	// The kubelet gives up a dead mount only when no pod here wants the volume. A Deployment starts the next pod at once,
+	// on this node it would get the same dead mount: keep it away until the mount is gone.
+	if slices.ContainsFunc(users, pod.overlaps) {
+		if err := m.kube.closeNode(ctx, m.cfg.node, true); err != nil {
+			return false, fmt.Errorf("close the node: %w", err)
+		}
+		m.closed, m.closedFor, m.closedAt = true, volumeHash(pv.Spec.CSI.Handle), now
+		log = append(log, "node_closed", true)
 	}
 	st.last = now
 	st.attempts++

@@ -2,6 +2,12 @@
 
 Versions follow [semver](https://semver.org): the number is in [VERSION](VERSION), in the binary (`--version`) and in the chart.
 
+## 0.3.0 (2026-12-27)
+
+- Fixed: a Deployment starts the next pod before the old one is gone; on the same node it got the same dead mount and never
+  started. The node now gets the taint `volume-medic/healing` until the mount is gone, for 3 minutes at most.
+- New right `patch` on nodes, limited by the admission policy to this one taint of the own node.
+
 ## 0.2.0 (2026-12-27)
 
 - CloudNativePG: copies are healed one after the other, only while all others are ready and follow the primary; the primary

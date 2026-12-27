@@ -98,7 +98,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
           labels: |
             org.opencontainers.image.title=volume-medic
-            org.opencontainers.image.description=Read-only HTTP service that shows the request: HTML, text or JSON
+            org.opencontainers.image.description=Recreates pods whose Mayastor volume lost its block device
             org.opencontainers.image.version=${{ steps.info.outputs.version }}
       - name: Build and push
         id: push

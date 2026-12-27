@@ -34,6 +34,8 @@ type world struct {
 	instances  int               // of the database cluster "db", its primary is db-1
 	repl       map[string]string // metrics page of an instance
 	dev        string
+	taint      string // of the node
+	noTaint    bool   // the API refuses it
 }
 
 func testPod(name, node, claim string, labels map[string]string, ready bool) map[string]any {
@@ -109,6 +111,24 @@ func (w *world) serve(rw http.ResponseWriter, r *http.Request) {
 			w.t.Errorf("delete of %s: uid %q, grace %v", name, in.Pre.UID, in.Grace)
 		}
 		w.deleted = append(w.deleted, name)
+	case p == "/api/v1/nodes/"+testNode && r.Method == http.MethodPatch:
+		var in struct {
+			Spec struct {
+				Taints []map[string]string `json:"taints"`
+			} `json:"spec"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		if r.Header.Get("Content-Type") != "application/strategic-merge-patch+json" || len(in.Spec.Taints) != 1 || in.Spec.Taints[0]["key"] != taintKey {
+			w.t.Errorf("patch of the node: %v", in)
+		}
+		if w.noTaint {
+			rw.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if w.taint = in.Spec.Taints[0]["effect"]; in.Spec.Taints[0]["$patch"] == "delete" {
+			w.taint = ""
+		}
+		reply(map[string]any{})
 	case p == "/apis/coordination.k8s.io/v1/namespaces/openebs/leases/"+leaseName:
 		if w.lease == nil {
 			rw.WriteHeader(http.StatusNotFound)
@@ -185,6 +205,79 @@ func TestRecreatesAllUsersOnThisNode(t *testing.T) {
 	w.round(10 * time.Minute)
 	if !strings.HasPrefix(w.verdict(), "gave up") || w.m.stats.stuck != 1 {
 		t.Fatal(w.verdict(), w.m.stats.stuck)
+	}
+}
+
+func deploymentPod(name string) map[string]any {
+	p := testPod(name, testNode, "data", nil, true)
+	p["metadata"].(map[string]any)["ownerReferences"] = []any{map[string]any{"kind": "ReplicaSet", "controller": true}}
+	return p
+}
+
+func TestKeepsTheNextPodAwayUntilTheMountIsGone(t *testing.T) {
+	w := newWorld(t)
+	closed := func(want bool) {
+		t.Helper()
+		if (w.taint == "NoSchedule") != want || w.m.closed != want {
+			t.Fatalf("taint %q, closed %v, want %v", w.taint, w.m.closed, want)
+		}
+	}
+	w.pods = append(w.pods, deploymentPod("app"))
+	w.loseDevice()
+	w.round(0)
+	w.round(time.Minute, "app")
+	closed(true)
+	w.round(closedPace)
+	closed(true) // the old pod is still stopping
+	if err := os.Mkdir(w.dev, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w.round(closedPace)
+	closed(false)
+	// a mount that does not go away closes the node only for a while
+	w.loseDevice()
+	w.round(0)
+	w.round(time.Minute, "app")
+	w.round(maxClosed - time.Second)
+	closed(true)
+	w.round(time.Second)
+	closed(false)
+	// at the end of the service at once
+	w.round(10*time.Minute, "app")
+	closed(true)
+	if err := w.m.reopen(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	closed(false)
+}
+
+func TestNodeStaysOpenForAStatefulSet(t *testing.T) {
+	w := newWorld(t)
+	w.pods = append(w.pods, testPod("app", testNode, "data", nil, true))
+	w.noTaint = true // not even asked
+	w.loseDevice()
+	w.round(0)
+	w.round(time.Minute, "app")
+}
+
+func TestStartRemovesALeftTaint(t *testing.T) {
+	w := newWorld(t)
+	w.taint, w.m.closed = "NoSchedule", true
+	w.round(0)
+	if w.taint != "" || w.m.closed {
+		t.Fatal(w.taint, w.m.closed)
+	}
+}
+
+func TestNothingIsDeletedWhenTheNodeCannotBeClosed(t *testing.T) {
+	w := newWorld(t)
+	w.pods = append(w.pods, deploymentPod("app"))
+	w.noTaint = true
+	w.loseDevice()
+	w.round(0)
+	w.round(time.Minute)
+	if w.verdict() != "error" || w.m.dead[volumeHash(testHandle)].attempts != 0 {
+		t.Fatal(w.verdict())
 	}
 }
 

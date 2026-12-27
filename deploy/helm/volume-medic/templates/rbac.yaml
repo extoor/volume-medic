@@ -9,6 +9,9 @@ rules:
   - {apiGroups: [""], resources: [persistentvolumes], verbs: [list]}
   - {apiGroups: [postgresql.cnpg.io], resources: [clusters], verbs: [get]}
   - {apiGroups: [""], resources: [pods], verbs: [list{{ if .Values.act }}, delete{{ end }}]}
+  {{- if .Values.act }}
+  - {apiGroups: [""], resources: [nodes], verbs: [patch]}   # the policy below: only one taint of its own node
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -31,7 +34,8 @@ metadata: {{- include "vm.meta" . | nindent 2 }}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: volume-medic}
 {{ include "vm.subjects" . }}
 ---
-# What RBAC cannot say: only pods of its own node (node name in the service account token), only its own Lease
+# What RBAC cannot say: only pods of its own node (node name in the service account token), only its own Lease, and on its
+# own node only the taint that keeps new pods away for a moment
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata: {{- include "vm.meta" . | nindent 2 }}
@@ -41,17 +45,29 @@ spec:
     resourceRules:
       - {apiGroups: [""], apiVersions: [v1], operations: [DELETE], resources: [pods]}
       - {apiGroups: [coordination.k8s.io], apiVersions: [v1], operations: [CREATE], resources: [leases]}
+      - {apiGroups: [""], apiVersions: [v1], operations: [UPDATE], resources: [nodes]}
   matchConditions:
     - name: volume-medic
       expression: request.userInfo.username == "system:serviceaccount:{{ .Release.Namespace }}:volume-medic"
+  variables:
+    - {name: node, expression: 'request.userInfo.?extra["authentication.kubernetes.io/node-name"][?0].orValue("")'}
+    - {name: taints, expression: 'request.resource.resource == "nodes" ? object.?spec.taints.orValue([]).filter(t, t.key != "volume-medic/healing") : []'}
+    - {name: oldTaints, expression: 'request.resource.resource == "nodes" ? oldObject.?spec.taints.orValue([]).filter(t, t.key != "volume-medic/healing") : []'}
   validations:
     - expression: >-
         request.resource.resource != "pods" ||
-        "authentication.kubernetes.io/node-name" in request.userInfo.extra &&
-        oldObject.spec.nodeName == request.userInfo.extra["authentication.kubernetes.io/node-name"][0]
+        variables.node != "" && oldObject.spec.nodeName == variables.node
       message: volume-medic may delete only pods of its own node
     - expression: request.resource.resource != "leases" || object.metadata.name == "volume-medic"
       message: volume-medic may create only its own Lease
+    - expression: >-
+        request.resource.resource != "nodes" ||
+        variables.node != "" && object.metadata.name == variables.node &&
+        variables.taints.all(t, t in variables.oldTaints) && variables.oldTaints.all(t, t in variables.taints) &&
+        object.?spec.taints.orValue([]).all(t, t.key != "volume-medic/healing" || t.effect == "NoSchedule") &&
+        object.?spec.unschedulable.orValue(false) == oldObject.?spec.unschedulable.orValue(false) &&
+        object.metadata.?labels == oldObject.metadata.?labels && object.metadata.?annotations == oldObject.metadata.?annotations
+      message: volume-medic may change only its own taint on its own node
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

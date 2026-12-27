@@ -12,7 +12,7 @@ spec:
   project: volume-medic
   source:
     repoURL: https://github.com/extoor/volume-medic.git
-    targetRevision: v0.2.0
+    targetRevision: v0.3.0
     path: deploy/helm/volume-medic
     helm:
       releaseName: volume-medic
