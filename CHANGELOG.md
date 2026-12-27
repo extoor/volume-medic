@@ -2,6 +2,11 @@
 
 Versions follow [semver](https://semver.org): the number is in [VERSION](VERSION), in the binary (`--version`) and in the chart.
 
+## 0.1.2 (2026-12-27)
+
+- Fixed: nothing was healed when installed by Argo CD, which leaves the Lease of the chart out without a word. The service
+  creates the Lease itself now; the admission policy lets it create only that one.
+
 ## 0.1.1 (2026-12-27)
 
 - Removed two unused fields (staticcheck); example Argo CD project and application.

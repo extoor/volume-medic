@@ -22,14 +22,15 @@ const (
 
 // world is a node (mount table, sysfs) plus a cluster API and a storage API, all in memory or a temporary folder.
 type world struct {
-	t       *testing.T
-	m       *medic
-	clock   time.Time
-	pods    []map[string]any
-	deleted []string
-	status  string // of the volume in the storage API
-	lease   map[string]any
-	dev     string
+	t          *testing.T
+	m          *medic
+	clock      time.Time
+	pods       []map[string]any
+	deleted    []string
+	status     string         // of the volume in the storage API
+	lease      map[string]any // nil: not there yet
+	leaseTaken bool           // another node creates it first
+	dev        string
 }
 
 func testPod(name, node, claim string, labels map[string]string, ready bool) map[string]any {
@@ -106,10 +107,21 @@ func (w *world) serve(rw http.ResponseWriter, r *http.Request) {
 		}
 		w.deleted = append(w.deleted, name)
 	case p == "/apis/coordination.k8s.io/v1/namespaces/openebs/leases/"+leaseName:
+		if w.lease == nil {
+			rw.WriteHeader(http.StatusNotFound)
+			return
+		}
 		if r.Method == http.MethodPut {
 			w.lease = nil
 			_ = json.NewDecoder(r.Body).Decode(&w.lease)
 		}
+		reply(w.lease)
+	case p == "/apis/coordination.k8s.io/v1/namespaces/openebs/leases" && r.Method == http.MethodPost:
+		if w.leaseTaken {
+			rw.WriteHeader(http.StatusConflict)
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&w.lease)
 		reply(w.lease)
 	default:
 		w.t.Errorf("unexpected %s %s", r.Method, p)
@@ -211,6 +223,7 @@ func TestGuards(t *testing.T) {
 		"turn": {func(w *world) {
 			w.lease["spec"] = map[string]any{"renewTime": w.clock.Add(50 * time.Second).Format(microTime), "leaseDurationSeconds": 60}
 		}, "waiting for its turn"},
+		"turn lost at creation": {func(w *world) { w.lease, w.leaseTaken = nil, true }, "waiting for its turn"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newWorld(t)
@@ -232,5 +245,20 @@ func TestEmptySysfsIsAnError(t *testing.T) {
 	w.m.cfg.sysDir = t.TempDir()
 	if err := w.m.check(context.Background()); err == nil || len(w.m.dead) != 0 {
 		t.Fatal("no error without sysfs")
+	}
+}
+
+func TestCreatesMissingLease(t *testing.T) {
+	w := newWorld(t)
+	w.lease = nil
+	w.pods = append(w.pods, testPod("app", testNode, "data", nil, true))
+	w.loseDevice()
+	w.round(0)
+	w.round(time.Minute, "app")
+	if w.lease == nil {
+		t.Fatal("no lease was created")
+	}
+	if got := w.lease["metadata"].(map[string]any)["name"]; got != leaseName {
+		t.Fatalf("lease name %v", got)
 	}
 }

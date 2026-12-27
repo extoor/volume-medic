@@ -223,17 +223,21 @@ const microTime = "2006-01-02T15:04:05.000000Z07:00"
 // takeTurn claims the cluster-wide turn for d: only one volume in the whole cluster is healed per turn. The lease is
 // never released early, so it is the pause between two actions as well.
 func (k *kube) takeTurn(ctx context.Context, ns, name, holder string, now time.Time, d time.Duration) (bool, error) {
-	path := "/apis/coordination.k8s.io/v1/namespaces/" + url.PathEscape(ns) + "/leases/" + url.PathEscape(name)
+	list := "/apis/coordination.k8s.io/v1/namespaces/" + url.PathEscape(ns) + "/leases"
+	method, path := http.MethodPut, list+"/"+url.PathEscape(name)
 	var l lease
-	if err := k.do(ctx, http.MethodGet, path, nil, &l); err != nil {
-		return false, err // the lease comes with the manifests: a missing one means no action
+	// The service creates the lease itself: Argo CD leaves Leases of a chart out without a word.
+	if err := k.do(ctx, http.MethodGet, path, nil, &l); isCode(err, http.StatusNotFound) {
+		method, path, l.Meta.Name = http.MethodPost, list, name
+	} else if err != nil {
+		return false, err
 	}
 	if t, err := time.Parse(time.RFC3339Nano, l.Spec.Renewed); err == nil && now.Before(t.Add(time.Duration(l.Spec.Duration)*time.Second)) {
 		return false, nil
 	}
 	l.APIVersion, l.Kind = "coordination.k8s.io/v1", "Lease"
 	l.Spec.Holder, l.Spec.Duration, l.Spec.Renewed = holder, int(d.Seconds()), now.UTC().Format(microTime)
-	err := k.do(ctx, http.MethodPut, path, l, nil) // resourceVersion makes a lost race a 409
+	err := k.do(ctx, method, path, l, nil) // a lost race is a 409: by resourceVersion, or because it exists by now
 	if isCode(err, http.StatusConflict) {
 		return false, nil
 	}

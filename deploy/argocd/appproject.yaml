@@ -21,6 +21,5 @@ spec:
     - {group: '', kind: ServiceAccount}
     - {group: rbac.authorization.k8s.io, kind: Role}
     - {group: rbac.authorization.k8s.io, kind: RoleBinding}
-    - {group: coordination.k8s.io, kind: Lease}
     - {group: networking.k8s.io, kind: NetworkPolicy}
     - {group: monitoring.coreos.com, kind: PodMonitor}

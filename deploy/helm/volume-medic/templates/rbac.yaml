@@ -20,6 +20,9 @@ kind: Role
 metadata: {{- include "vm.meta" . | nindent 2 }}
 rules:
   - {apiGroups: [coordination.k8s.io], resources: [leases], resourceNames: [volume-medic], verbs: [get, update]}
+  {{- if .Values.act }}
+  - {apiGroups: [coordination.k8s.io], resources: [leases], verbs: [create]}   # the policy below: only its own name
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -27,12 +30,7 @@ metadata: {{- include "vm.meta" . | nindent 2 }}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: volume-medic}
 {{ include "vm.subjects" . }}
 ---
-# one action at a time in the whole cluster
-apiVersion: coordination.k8s.io/v1
-kind: Lease
-metadata: {{- include "vm.meta" . | nindent 2 }}
----
-# RBAC cannot say "only pods of my own node": this policy does, from the node name in the service account token
+# What RBAC cannot say: only pods of its own node (node name in the service account token), only its own Lease
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata: {{- include "vm.meta" . | nindent 2 }}
@@ -41,14 +39,18 @@ spec:
   matchConstraints:
     resourceRules:
       - {apiGroups: [""], apiVersions: [v1], operations: [DELETE], resources: [pods]}
+      - {apiGroups: [coordination.k8s.io], apiVersions: [v1], operations: [CREATE], resources: [leases]}
   matchConditions:
     - name: volume-medic
       expression: request.userInfo.username == "system:serviceaccount:{{ .Release.Namespace }}:volume-medic"
   validations:
     - expression: >-
+        request.resource.resource != "pods" ||
         "authentication.kubernetes.io/node-name" in request.userInfo.extra &&
         oldObject.spec.nodeName == request.userInfo.extra["authentication.kubernetes.io/node-name"][0]
       message: volume-medic may delete only pods of its own node
+    - expression: request.resource.resource != "leases" || object.metadata.name == "volume-medic"
+      message: volume-medic may create only its own Lease
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
