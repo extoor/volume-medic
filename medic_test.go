@@ -1,0 +1,236 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	testNode   = "node1"
+	testHandle = "11111111-2222-3333-4444-555555555555"
+	testPlugin = "/var/lib/kubelet/plugins/kubernetes.io/csi/io.openebs.csi-mayastor"
+)
+
+// world is a node (mount table, sysfs) plus a cluster API and a storage API, all in memory or a temporary folder.
+type world struct {
+	t       *testing.T
+	m       *medic
+	clock   time.Time
+	pods    []map[string]any
+	deleted []string
+	status  string // of the volume in the storage API
+	lease   map[string]any
+	dev     string
+}
+
+func testPod(name, node, claim string, labels map[string]string, ready bool) map[string]any {
+	st := "False"
+	if ready {
+		st = "True"
+	}
+	return map[string]any{
+		"metadata": map[string]any{"name": name, "namespace": "app", "uid": "uid-" + name, "labels": labels,
+			"ownerReferences": []any{map[string]any{"kind": "StatefulSet", "controller": true}}},
+		"spec":   map[string]any{"nodeName": node, "volumes": []any{map[string]any{"persistentVolumeClaim": map[string]any{"claimName": claim}}}},
+		"status": map[string]any{"phase": "Running", "conditions": []any{map[string]any{"type": "Ready", "status": st}}},
+	}
+}
+
+func newWorld(t *testing.T) *world {
+	t.Helper()
+	dir := t.TempDir()
+	w := &world{t: t, clock: time.Date(2026, 12, 27, 12, 42, 0, 0, time.UTC), status: "Online",
+		lease: map[string]any{"metadata": map[string]any{"name": leaseName, "resourceVersion": "1"}, "spec": map[string]any{}}}
+	blocks := filepath.Join(dir, "sys", "dev", "block")
+	if err := os.MkdirAll(filepath.Join(blocks, "179:0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w.dev = filepath.Join(blocks, "259:7")
+	if err := os.Mkdir(w.dev, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	table := fmt.Sprintf("30 1 179:2 / / rw - ext4 /dev/root rw\n"+
+		"90 30 259:7 / %[1]s/%[2]s/globalmount rw,relatime shared:1 - ext4 /dev/nvme5n1 rw\n"+
+		"91 30 259:7 / /var/lib/kubelet/pods/x/volumes/kubernetes.io~csi/pvc-1/mount rw - ext4 /dev/nvme5n1 rw\n"+
+		"92 30 0:55 / %[1]s/%[3]s/globalmount rw - nfs srv:/x rw\n", testPlugin, volumeHash(testHandle), volumeHash("nfs"))
+	info := filepath.Join(dir, "mountinfo")
+	if err := os.WriteFile(info, []byte(table), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	api := httptest.NewServer(http.HandlerFunc(w.serve))
+	t.Cleanup(api.Close)
+	w.m = &medic{cfg: config{node: testNode, namespace: "openebs", mountinfo: info, sysDir: filepath.Join(dir, "sys"), pluginDir: testPlugin,
+		driver: "io.openebs.csi-mayastor", storageAPI: api.URL, act: true, deadFor: time.Minute, turn: time.Minute,
+		retryAfter: 10 * time.Minute, maxDead: 6, maxAttempts: 3},
+		kube: &kube{base: api.URL, http: api.Client()}, http: api.Client(), now: func() time.Time { return w.clock },
+		dead: map[string]*volumeState{}, stats: &stats{}}
+	return w
+}
+
+func (w *world) serve(rw http.ResponseWriter, r *http.Request) {
+	reply := func(v any) { _ = json.NewEncoder(rw).Encode(v) }
+	switch p := r.URL.Path; {
+	case p == "/api/v1/persistentvolumes":
+		reply(map[string]any{"items": []any{map[string]any{"metadata": map[string]any{"name": "pvc-1"}, "spec": map[string]any{
+			"claimRef": map[string]any{"namespace": "app", "name": "data"},
+			"csi":      map[string]any{"driver": "io.openebs.csi-mayastor", "volumeHandle": testHandle}}}}})
+	case p == "/v0/volumes/"+testHandle:
+		reply(map[string]any{"state": map[string]any{"status": w.status}})
+	case p == "/api/v1/namespaces/app/pods":
+		var out []any
+		node, _ := strings.CutPrefix(r.URL.Query().Get("fieldSelector"), "spec.nodeName=")
+		for _, x := range w.pods {
+			if node == "" || x["spec"].(map[string]any)["nodeName"] == node {
+				out = append(out, x)
+			}
+		}
+		reply(map[string]any{"items": out})
+	case strings.HasPrefix(p, "/api/v1/namespaces/app/pods/") && r.Method == http.MethodDelete:
+		var in struct {
+			Pre   struct{ UID string } `json:"preconditions"`
+			Grace *int                 `json:"gracePeriodSeconds"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		name := filepath.Base(p)
+		if in.Pre.UID != "uid-"+name || in.Grace != nil {
+			w.t.Errorf("delete of %s: uid %q, grace %v", name, in.Pre.UID, in.Grace)
+		}
+		w.deleted = append(w.deleted, name)
+	case p == "/apis/coordination.k8s.io/v1/namespaces/openebs/leases/"+leaseName:
+		if r.Method == http.MethodPut {
+			w.lease = nil
+			_ = json.NewDecoder(r.Body).Decode(&w.lease)
+		}
+		reply(w.lease)
+	default:
+		w.t.Errorf("unexpected %s %s", r.Method, p)
+		rw.WriteHeader(http.StatusNotFound)
+	}
+}
+
+func (w *world) loseDevice() {
+	if err := os.Remove(w.dev); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+func (w *world) round(after time.Duration, want ...string) {
+	w.t.Helper()
+	w.clock = w.clock.Add(after)
+	w.deleted = nil
+	if err := w.m.check(context.Background()); err != nil {
+		w.t.Fatal(err)
+	}
+	if !slices.Equal(w.deleted, want) {
+		w.t.Fatalf("deleted %v, want %v (state %v)", w.deleted, want, w.verdict())
+	}
+}
+
+func (w *world) verdict() string {
+	if st := w.m.dead[volumeHash(testHandle)]; st != nil {
+		return st.verdict
+	}
+	return "alive"
+}
+
+func TestHealthyVolumeIsLeftAlone(t *testing.T) {
+	w := newWorld(t)
+	w.pods = append(w.pods, testPod("a", testNode, "data", nil, false)) // not ready, but the device is there
+	w.round(0)
+	w.round(time.Hour)
+}
+
+func TestRecreatesAllUsersOnThisNode(t *testing.T) {
+	w := newWorld(t)
+	w.pods = append(w.pods, testPod("app", testNode, "data", nil, true), testPod("web", testNode, "data", nil, true),
+		testPod("other-claim", testNode, "logs", nil, true), testPod("other-node", "node2", "data", nil, true))
+	w.loseDevice()
+	w.round(0) // not sure yet
+	w.round(time.Minute, "app", "web")
+	w.round(30 * time.Second) // no second try at once
+	w.round(10*time.Minute, "app", "web")
+	w.round(10*time.Minute, "app", "web")
+	w.round(10 * time.Minute)
+	if !strings.HasPrefix(w.verdict(), "gave up") || w.m.stats.stuck != 1 {
+		t.Fatal(w.verdict(), w.m.stats.stuck)
+	}
+}
+
+func TestWaitsForStorage(t *testing.T) {
+	w := newWorld(t)
+	w.pods = append(w.pods, testPod("app", testNode, "data", nil, true))
+	w.status = "Unknown"
+	w.loseDevice()
+	w.round(0)
+	w.round(time.Hour)
+	w.status = "Degraded"
+	w.round(time.Minute, "app")
+}
+
+// The outage of 2026-12-27: the primary has lost its disk, the storage node is still down, the replicas are fine.
+func TestDatabaseWithReadyPeerDoesNotWait(t *testing.T) {
+	db := map[string]string{cnpgCluster: "db"}
+	for _, peerReady := range []bool{true, false} {
+		w := newWorld(t)
+		w.status = "Unknown"
+		w.pods = append(w.pods, testPod("db-1", testNode, "data", db, false), testPod("db-2", "node2", "data-2", db, peerReady))
+		w.loseDevice()
+		w.round(0)
+		if peerReady {
+			w.round(time.Minute, "db-1")
+		} else {
+			w.round(time.Minute)
+		}
+	}
+}
+
+func TestGuards(t *testing.T) {
+	set := func(p map[string]any, k string, v any) map[string]any {
+		p["metadata"].(map[string]any)[k] = v
+		return p
+	}
+	for name, c := range map[string]struct {
+		prep func(*world)
+		want string
+	}{
+		"report only": {func(w *world) { w.m.cfg.act = false }, "would recreate"},
+		"namespace":   {func(w *world) { w.m.cfg.reportOnly = []string{"app"} }, "would recreate"},
+		"too many":    {func(w *world) { w.m.cfg.maxDead = 0 }, "too many"},
+		"annotation":  {func(w *world) { set(w.pods[0], "annotations", map[string]string{ignoreAnnotation: "true"}) }, "ignored"},
+		"bare pod":    {func(w *world) { set(w.pods[0], "ownerReferences", nil) }, "pod app has no controller"},
+		"deleting":    {func(w *world) { set(w.pods[0], "deletionTimestamp", "2026-12-27T12:00:00Z") }, "pod app is being deleted"},
+		"turn": {func(w *world) {
+			w.lease["spec"] = map[string]any{"renewTime": w.clock.Add(50 * time.Second).Format(microTime), "leaseDurationSeconds": 60}
+		}, "waiting for its turn"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t)
+			w.pods = append(w.pods, testPod("app", testNode, "data", nil, true))
+			c.prep(w)
+			w.loseDevice()
+			w.round(0)
+			w.round(time.Minute)
+			if !strings.HasPrefix(w.verdict(), c.want) {
+				t.Fatalf("verdict %q, want %q", w.verdict(), c.want)
+			}
+		})
+	}
+}
+
+// Without sysfs every volume would look dead: the round has to fail instead.
+func TestEmptySysfsIsAnError(t *testing.T) {
+	w := newWorld(t)
+	w.m.cfg.sysDir = t.TempDir()
+	if err := w.m.check(context.Background()); err == nil || len(w.m.dead) != 0 {
+		t.Fatal("no error without sysfs")
+	}
+}

@@ -1,0 +1,4 @@
+act: true
+reportOnly: [demo]
+podMonitor:
+  enabled: true

@@ -1,0 +1,40 @@
+**English** | [Українська](README.uk.md) | [Русский](README.ru.md)
+
+# volume-medic
+
+Recreates pods whose [Mayastor](https://openebs.io) volume lost its block device.
+
+## The problem
+
+A volume with one copy lives on one storage node. If that node hangs, the kernel of the node with the pod waits for the
+NVMe-oF target for a while, then removes the block device. The mount stays, but every access ends in `Input/output error`,
+also after the storage node is back. Kubernetes restarts the container in the same pod, with the same dead mount; a process that
+does not exit (PostgreSQL) even stays `Running`. Only a new pod gets a new mount.
+
+## What it does
+
+One copy per node, every 30 s: reads the mount table and checks in sysfs that the block device of each staged volume still
+exists. No file system is touched, so a hanging volume cannot block it. When a device is gone for a minute, it deletes the pods on
+this node that use the volume, and their controller creates them again.
+
+| Guard | |
+|---|---|
+| Storage | waits until Mayastor reports the volume `Online` / `Degraded`; a CloudNativePG instance need not wait if another one is ready |
+| Pace | one volume per minute in the whole cluster (a Lease) |
+| Retries | 3 per volume, 10 min apart, then `volume_medic_stuck_volumes` |
+| Many at once | over 6 dead volumes on a node: report only |
+| Pods | only pods with a controller; normal grace period, never by force |
+| Opt out | annotation `volume-medic/ignore: "true"` on the pod, or the namespace in `reportOnly` |
+
+It cannot delete volumes or claims, and an admission policy limits it to pods of its own node. It does not repair a node that hangs.
+
+## Install
+
+Reports only until `act=true`; the right to delete pods is granted only then. Kubernetes 1.32 or newer.
+
+```sh
+helm upgrade --install volume-medic deploy/helm/volume-medic -n openebs
+```
+
+Metrics on `:9809/metrics`: `volume_medic_dead_volumes`, `volume_medic_stuck_volumes`, `volume_medic_pods_deleted_total`,
+`volume_medic_failed_checks_total`. Settings: [values.yaml](deploy/helm/volume-medic/values.yaml), `volume-medic --help`.

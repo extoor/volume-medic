@@ -1,0 +1,50 @@
+{{- $plugin := printf "%s/plugins/kubernetes.io/csi/%s" .Values.kubeletDir .Values.driver }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {{- include "vm.meta" . | nindent 2 }}
+spec:
+  selector:
+    matchLabels: {{- include "vm.labels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "vm.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: volume-medic
+      priorityClassName: system-node-critical
+      tolerations: [{operator: Exists}]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: volume-medic
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}{{ with .Values.image.digest }}@{{ . }}{{ end }}"
+          args:
+            - --act={{ .Values.act }}
+            - --report-only={{ join "," .Values.reportOnly }}
+            - --driver={{ .Values.driver }}
+            - --plugin-dir={{ $plugin }}
+            - --storage-api={{ .Values.storageAPI }}
+            - --log-level={{ .Values.logLevel }}
+            - --listen=:{{ .Values.port }}
+            {{- with .Values.extraArgs }}{{ toYaml . | nindent 12 }}{{ end }}
+          env:
+            - {name: NODE_NAME, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}
+            - {name: POD_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+          ports: [{name: metrics, containerPort: {{ .Values.port }}}]
+          livenessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 60
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            # only the staging folder of this driver: the mount table then lists its volumes. The files in them stay
+            # closed for UID 65532; HostToContainer: mounts made later show up, unmounted ones go away.
+            - {name: staged, mountPath: {{ $plugin }}, readOnly: true, mountPropagation: HostToContainer}
+      volumes:
+        - {name: staged, hostPath: {path: {{ $plugin }}, type: DirectoryOrCreate}}
