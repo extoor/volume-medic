@@ -47,6 +47,7 @@ type pod struct {
 	} `json:"spec"`
 	Status struct {
 		Phase      string `json:"phase"`
+		IP         string `json:"podIP"`
 		Conditions []struct {
 			Type   string `json:"type"`
 			Status string `json:"status"`

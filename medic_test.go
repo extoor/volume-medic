@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -27,9 +28,11 @@ type world struct {
 	clock      time.Time
 	pods       []map[string]any
 	deleted    []string
-	status     string         // of the volume in the storage API
-	lease      map[string]any // nil: not there yet
-	leaseTaken bool           // another node creates it first
+	status     string            // of the volume in the storage API
+	lease      map[string]any    // nil: not there yet
+	leaseTaken bool              // another node creates it first
+	instances  int               // of the database cluster "db", its primary is db-1
+	repl       map[string]string // metrics page of an instance
 	dev        string
 }
 
@@ -71,8 +74,8 @@ func newWorld(t *testing.T) *world {
 	t.Cleanup(api.Close)
 	w.m = &medic{cfg: config{node: testNode, namespace: "openebs", mountinfo: info, sysDir: filepath.Join(dir, "sys"), pluginDir: testPlugin,
 		driver: "io.openebs.csi-mayastor", storageAPI: api.URL, act: true, deadFor: time.Minute, turn: time.Minute,
-		retryAfter: 10 * time.Minute, maxDead: 6, maxAttempts: 3},
-		kube: &kube{base: api.URL, http: api.Client()}, http: api.Client(), now: func() time.Time { return w.clock },
+		retryAfter: 10 * time.Minute, maxLag: 30 * time.Second, maxDead: 6, maxAttempts: 3},
+		kube: &kube{base: api.URL, http: api.Client()}, http: api.Client(), metricsURL: func(p pod) string { return api.URL + "/metrics/" + p.Meta.Name }, now: func() time.Time { return w.clock },
 		dead: map[string]*volumeState{}, stats: &stats{}}
 	return w
 }
@@ -123,6 +126,14 @@ func (w *world) serve(rw http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&w.lease)
 		reply(w.lease)
+	case p == "/apis/postgresql.cnpg.io/v1/namespaces/app/clusters/db":
+		reply(map[string]any{"spec": map[string]any{"instances": w.instances}, "status": map[string]any{"currentPrimary": "db-1"}})
+	case strings.HasPrefix(p, "/metrics/"):
+		page, ok := w.repl[filepath.Base(p)]
+		if !ok {
+			rw.WriteHeader(http.StatusServiceUnavailable)
+		}
+		_, _ = io.WriteString(rw, page)
 	default:
 		w.t.Errorf("unexpected %s %s", r.Method, p)
 		rw.WriteHeader(http.StatusNotFound)
@@ -186,23 +197,6 @@ func TestWaitsForStorage(t *testing.T) {
 	w.round(time.Hour)
 	w.status = "Degraded"
 	w.round(time.Minute, "app")
-}
-
-// The outage of 2026-12-27: the primary has lost its disk, the storage node is still down, the replicas are fine.
-func TestDatabaseWithReadyPeerDoesNotWait(t *testing.T) {
-	db := map[string]string{cnpgCluster: "db"}
-	for _, peerReady := range []bool{true, false} {
-		w := newWorld(t)
-		w.status = "Unknown"
-		w.pods = append(w.pods, testPod("db-1", testNode, "data", db, false), testPod("db-2", "node2", "data-2", db, peerReady))
-		w.loseDevice()
-		w.round(0)
-		if peerReady {
-			w.round(time.Minute, "db-1")
-		} else {
-			w.round(time.Minute)
-		}
-	}
 }
 
 func TestGuards(t *testing.T) {

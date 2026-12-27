@@ -19,7 +19,8 @@ this node that use the volume, and their controller creates them again.
 
 | Guard | |
 |---|---|
-| Storage | waits until Mayastor reports the volume `Online` / `Degraded`; a CloudNativePG instance need not wait if another one is ready |
+| Storage | waits until Mayastor reports the volume `Online` / `Degraded` |
+| Databases | CloudNativePG: one copy at a time, only while all others are ready and following; the primary only if a replica has all its data, then without waiting for the storage; two broken copies: report only; a single instance once its storage is back |
 | Pace | one volume per minute in the whole cluster (a Lease) |
 | Retries | 3 per volume, 10 min apart, then `volume_medic_stuck_volumes` |
 | Many at once | over 6 dead volumes on a node: report only |

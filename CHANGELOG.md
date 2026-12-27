@@ -2,6 +2,13 @@
 
 Versions follow [semver](https://semver.org): the number is in [VERSION](VERSION), in the binary (`--version`) and in the chart.
 
+## 0.2.0 (2026-12-27)
+
+- CloudNativePG: copies are healed one after the other, only while all others are ready and follow the primary; the primary
+  only if a replica has all its data; two broken copies are only reported; a single instance once its storage is back.
+- Fixed: a ready connection pooler counted as another ready instance of the database.
+- Reads the CloudNativePG clusters (new right `get`) and the metrics of the instances (port 9187).
+
 ## 0.1.2 (2026-12-27)
 
 - Fixed: nothing was healed when installed by Argo CD, which leaves the Lease of the chart out without a word. The service

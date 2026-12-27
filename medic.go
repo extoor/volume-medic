@@ -15,7 +15,7 @@ import (
 
 const (
 	ignoreAnnotation = "volume-medic/ignore" // "true" on a pod: never touch its volume
-	cnpgCluster      = "cnpg.io/cluster"     // label of a CloudNativePG instance
+	waitForStorage   = "waiting for the storage"
 	leaseName        = "volume-medic"
 )
 
@@ -26,6 +26,7 @@ type config struct {
 	act                          bool
 	reportOnly                   []string // namespaces that are only reported
 	deadFor, turn, retryAfter    time.Duration
+	maxLag                       time.Duration // up to this a database replica counts as following
 	maxDead, maxAttempts         int
 }
 
@@ -37,12 +38,13 @@ type volumeState struct {
 }
 
 type medic struct {
-	cfg   config
-	kube  *kube
-	http  *http.Client
-	now   func() time.Time
-	dead  map[string]*volumeState // by volume hash
-	stats *stats
+	cfg        config
+	kube       *kube
+	http       *http.Client
+	metricsURL func(pod) string // of a database instance
+	now        func() time.Time
+	dead       map[string]*volumeState // by volume hash
+	stats      *stats
 }
 
 // storageOnline asks the Mayastor API whether the volume can be used again.
@@ -178,15 +180,19 @@ func (m *medic) heal(ctx context.Context, st *volumeState, pv persistentVolume, 
 	if err != nil {
 		slog.Warn("volume state unknown", append(log, "err", err)...)
 	}
-	if !online {
-		// A database with another ready instance need not wait: without the broken pod the operator can fail over.
-		ok, err := m.hasReadyPeer(ctx, users)
+	if i := slices.IndexFunc(users, pod.instance); i >= 0 {
+		if len(users) > 1 {
+			return say("a database shares its volume with other pods, needs a person")
+		}
+		why, err := m.databaseBlocks(ctx, users[i], online)
 		if err != nil {
 			return false, err
 		}
-		if !ok {
-			return say("waiting for the storage")
+		if why != "" {
+			return say(why)
 		}
+	} else if !online {
+		return say(waitForStorage)
 	}
 	names := make([]string, len(users))
 	for i, p := range users {
@@ -213,16 +219,4 @@ func (m *medic) heal(ctx context.Context, st *volumeState, pv persistentVolume, 
 		m.stats.healed.Add(1)
 	}
 	return true, nil
-}
-
-// hasReadyPeer: the only user is a CloudNativePG instance and another instance of its cluster is ready.
-func (m *medic) hasReadyPeer(ctx context.Context, users []pod) (bool, error) {
-	if len(users) != 1 || users[0].Meta.Labels[cnpgCluster] == "" {
-		return false, nil
-	}
-	peers, err := m.kube.pods(ctx, users[0].Meta.Namespace, "", cnpgCluster+"="+users[0].Meta.Labels[cnpgCluster])
-	if err != nil {
-		return false, err
-	}
-	return slices.ContainsFunc(peers, func(p pod) bool { return p.Meta.UID != users[0].Meta.UID && p.ready() }), nil
 }

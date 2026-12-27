@@ -8,8 +8,8 @@ spec:
   ingress:
     - ports: [{port: metrics}]
   egress:
-    # DNS, the Kubernetes API, the Mayastor REST API
-    - ports: [{port: 53, protocol: UDP}, {port: 53}, {port: 443}, {port: 6443}, {port: {{ regexFind "[0-9]+$" .Values.storageAPI }}}]
+    # DNS, the Kubernetes API, the metrics of CloudNativePG instances, the Mayastor REST API
+    - ports: [{port: 53, protocol: UDP}, {port: 53}, {port: 443}, {port: 6443}, {port: 9187}, {port: {{ regexFind "[0-9]+$" .Values.storageAPI }}}]
 {{- if .Values.podMonitor.enabled }}
 ---
 apiVersion: monitoring.coreos.com/v1

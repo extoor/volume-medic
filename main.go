@@ -36,7 +36,7 @@ func (s *stats) set(staged int, dead map[string]*volumeState) {
 	defer s.mu.Unlock()
 	s.staged, s.dead, s.stuck, s.last = staged, len(dead), 0, time.Now()
 	for _, d := range dead {
-		if strings.HasPrefix(d.verdict, "gave up") || strings.HasPrefix(d.verdict, "too many") {
+		if strings.HasSuffix(d.verdict, "needs a person") || strings.HasPrefix(d.verdict, "too many") {
 			s.stuck++
 		}
 	}
@@ -92,6 +92,7 @@ func main() {
 	flag.DurationVar(&c.deadFor, "dead-for", time.Minute, "a device has to be gone this long")
 	flag.DurationVar(&c.turn, "turn", time.Minute, "pause between two actions in the whole cluster")
 	flag.DurationVar(&c.retryAfter, "retry-after", 10*time.Minute, "pause before the same volume is tried again")
+	flag.DurationVar(&c.maxLag, "max-lag", 30*time.Second, "replication lag up to which a database replica counts as following")
 	flag.IntVar(&c.maxAttempts, "max-attempts", 3, "tries per dead volume, then a person has to look")
 	flag.IntVar(&c.maxDead, "max-dead", 6, "with more dead volumes on this node only report")
 	listen := flag.String("listen", ":9809", "address of /metrics and /healthz")
@@ -125,7 +126,7 @@ func run(c config, interval time.Duration, listen string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
-	m := &medic{cfg: c, kube: k, http: &http.Client{Timeout: 10 * time.Second}, now: time.Now, dead: map[string]*volumeState{}, stats: &stats{last: time.Now()}}
+	m := &medic{cfg: c, kube: k, http: &http.Client{Timeout: 10 * time.Second}, metricsURL: instanceMetricsURL, now: time.Now, dead: map[string]*volumeState{}, stats: &stats{last: time.Now()}}
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", m.stats)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
