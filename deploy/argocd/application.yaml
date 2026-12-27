@@ -1,0 +1,29 @@
+# Argo CD Application: the chart straight from this repository, in the AppProject "volume-medic" (appproject.yaml).
+# Pinned to a release tag on purpose: this service may delete pods, so a new version is rolled out by hand
+# (targetRevision and image.digest together). Real values go into a copy outside git (deploy/local/, git-ignored).
+#   kubectl apply -n argocd -f deploy/argocd/appproject.yaml
+#   kubectl apply -n argocd -f deploy/argocd/application.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: volume-medic
+  namespace: argocd
+spec:
+  project: volume-medic
+  source:
+    repoURL: https://github.com/extoor/volume-medic.git
+    targetRevision: v0.1.1
+    path: deploy/helm/volume-medic
+    helm:
+      releaseName: volume-medic
+      valuesObject:
+        act: false       # report only; true after the log looked right for some days
+        reportOnly: []
+        podMonitor:
+          enabled: true
+          labels: {release: prometheus}
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: openebs
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}

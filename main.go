@@ -24,7 +24,6 @@ var version = "dev"
 type stats struct {
 	mu      sync.Mutex
 	staged  int
-	oldest  time.Time
 	dead    int
 	stuck   int
 	last    time.Time

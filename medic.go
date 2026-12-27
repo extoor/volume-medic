@@ -20,13 +20,13 @@ const (
 )
 
 type config struct {
-	node, namespace                string
-	mountinfo, sysDir, pluginDir   string
-	driver, storageAPI             string
-	act                            bool
-	reportOnly                     []string // namespaces that are only reported
-	deadFor, turn, retryAfter      time.Duration
-	maxDead, maxAttempts, interval int
+	node, namespace              string
+	mountinfo, sysDir, pluginDir string
+	driver, storageAPI           string
+	act                          bool
+	reportOnly                   []string // namespaces that are only reported
+	deadFor, turn, retryAfter    time.Duration
+	maxDead, maxAttempts         int
 }
 
 type volumeState struct {

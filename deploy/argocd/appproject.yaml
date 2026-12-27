@@ -1,0 +1,26 @@
+# Argo CD AppProject for volume-medic: only this repository, only its namespace, only the kinds the chart renders.
+#   kubectl apply -n argocd -f deploy/argocd/appproject.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: volume-medic
+  namespace: argocd
+spec:
+  description: volume-medic (github.com/extoor/volume-medic) next to the storage it watches
+  sourceRepos: ['https://github.com/extoor/volume-medic.git']
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: openebs
+  clusterResourceWhitelist:
+    - {group: rbac.authorization.k8s.io, kind: ClusterRole}
+    - {group: rbac.authorization.k8s.io, kind: ClusterRoleBinding}
+    - {group: admissionregistration.k8s.io, kind: ValidatingAdmissionPolicy}
+    - {group: admissionregistration.k8s.io, kind: ValidatingAdmissionPolicyBinding}
+  namespaceResourceWhitelist:
+    - {group: apps, kind: DaemonSet}
+    - {group: '', kind: ServiceAccount}
+    - {group: rbac.authorization.k8s.io, kind: Role}
+    - {group: rbac.authorization.k8s.io, kind: RoleBinding}
+    - {group: coordination.k8s.io, kind: Lease}
+    - {group: networking.k8s.io, kind: NetworkPolicy}
+    - {group: monitoring.coreos.com, kind: PodMonitor}
